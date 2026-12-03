@@ -742,6 +742,27 @@ function markPaceSession() {
 }
 
 /**
+ * 切后台 / 弹窗遮罩 / 息屏 → 停表（只累计前台时长）。
+ * 页面 onHide 调用；不调也不会崩，只是会把后台时间也算进去（旧行为）。
+ */
+function pausePaceSession() {
+  const u = get();
+  const pace = require('./pace.js');
+  const fgMs = pace.pauseSession(u, getPaceConfig());
+  save(u);
+  return fgMs;
+}
+
+/** 回到前台 → 重新起算（页面 onShow 调用；幂等） */
+function resumePaceSession() {
+  const u = get();
+  const pace = require('./pace.js');
+  const at = pace.resumeSession(u, getPaceConfig());
+  save(u);
+  return at;
+}
+
+/**
  * 结算本次学习行为并扣减精力（按实际时长）。
  * @returns {{spent:Number,energy:Number,pool:Number,drained:Boolean}|null} 无起点时返回 null
  */
@@ -1601,7 +1622,7 @@ module.exports = {
   getOpenid, getBindInfo, getWxProfile, setWxProfile, isOnboarded, isGuest,
   getComments, addComment,
   getLearner, saveLearner, getSubjectProfile, saveSubjectProfile,
-  getPaceConfig, getPaceSnapshot, spendPace, markPaceSession, settlePaceSession, checkPaceCap,
+  getPaceConfig, getPaceSnapshot, spendPace, markPaceSession, pausePaceSession, resumePaceSession, settlePaceSession, checkPaceCap,
   getScenarioBanner, getScenario, advanceScenario,
   resolveGrade, parseGrade,
   exportJSON, importJSON

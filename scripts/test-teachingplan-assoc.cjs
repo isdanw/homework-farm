@@ -95,7 +95,8 @@ function legacyUserPrompt(input, toc) {
   const tcSrc = require('fs').readFileSync(path.join(__dirname, '../cloudfunctions/tutorChat/index.js'), 'utf8');
   ok(tcSrc.indexOf('【教学计划参考（教学目标与重点）】') > 0, 'tutorChat 含教学计划参考块文案');
   ok(tcSrc.indexOf('teachingPlan: str(event.teachingPlan, 1500)') > 0, 'tutorChat 接收 teachingPlan 参数（≤1500）');
-  ok(tcSrc.indexOf('buildMessages(input.subject, input.content, input.history, input.learner, input.learnerCtx, input.unitCtx, input.teachingPlan)') > 0, 'buildMessages 透传 teachingPlan');
+  // 断言按「第 7 个实参是 teachingPlan」判，不锁后续新增参数（refCtx 是后加的，锁死会变成假红）
+  ok(/buildMessages\(\s*input\.subject,\s*input\.content,\s*input\.history,\s*input\.learner,\s*input\.learnerCtx,\s*input\.unitCtx,\s*input\.teachingPlan\b/.test(tcSrc), 'buildMessages 透传 teachingPlan');
 
   console.log('\n教学计划关联单测：' + pass + ' PASS / ' + fail + ' FAIL');
   process.exit(fail ? 1 : 0);

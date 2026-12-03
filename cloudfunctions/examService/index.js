@@ -570,12 +570,94 @@ const QUESTION_TYPES = {
   }
 };
 
+/** 年级 → 数字（用于判邻近年级；只认这些写法，认不出返回 0） */
+const GRADE_NUM = {
+  '一年级': 1, '二年级': 2, '三年级': 3, '四年级': 4, '五年级': 5, '六年级': 6,
+  '七年级': 7, '八年级': 8, '九年级': 9, '初一': 7, '初二': 8, '初三': 9,
+  '高一': 10, '高二': 11, '高三': 12
+};
+
+/** 题型库作用域五态文案（只用于回执与前端提示，不改变出卷内容） */
+const TYPE_SCOPE_TEXT = {
+  exact: '本年级题型库已覆盖',
+  neighbor: '本年级暂无题型库，可回退到邻近年级题型',
+  generic: '本学科暂无题型库，按通用出题要求出题',
+  mix: '按指定题型配比出题',
+  missing: '暂不支持该学科'
+};
+
+/**
+ * 题型库作用域判定（2026-12-03）。
+ *
+ * 【它解决什么】QUESTION_TYPES 目前只覆盖 math/chinese 的「一年级」。出二年级数学卷、
+ * 或任何英语卷时，buildTypeLibBlock 静默返回 ''，AI 退回通用要求自由发挥 ——
+ * 家长拿到的卷子「看起来一样」，实际质量是两档，而且没有任何字段说明。
+ *
+ * 【为什么不顺手让它自动回退】那会改变现有出卷内容（可能变好，但属于行为变更）。
+ * 本函数只做**判定与回执**，回退注入必须由调用方显式传 { fallback:true } 打开。
+ *
+ * @returns {{state:'exact'|'neighbor'|'generic'|'missing', subject, grade,
+ *            fallbackGrade:String, count:Number, text:String}}
+ */
+function typeLibScope(subject, grade) {
+  const g = String(grade || '');
+  const s = String(subject || '');
+  if (!SUBJECT_NAMES[s]) {
+    return { state: 'missing', subject: s, grade: g, fallbackGrade: '', count: 0, text: TYPE_SCOPE_TEXT.missing };
+  }
+  const lib = QUESTION_TYPES[s] || {};
+  const grades = Object.keys(lib).filter(k => (lib[k] || []).length);
+  if (grades.indexOf(g) >= 0) {
+    return { state: 'exact', subject: s, grade: g, fallbackGrade: '', count: lib[g].length, text: TYPE_SCOPE_TEXT.exact };
+  }
+  // 找最近年级（同差取低年级），差 ≤2 才算「邻近」，否则视为本学科无可用题型
+  const n = GRADE_NUM[g] || 0;
+  let best = '', bestD = 99;
+  grades.forEach(k => {
+    const d = n ? Math.abs((GRADE_NUM[k] || 0) - n) : 99;
+    if (d < bestD) { bestD = d; best = k; }
+  });
+  if (n && best && bestD <= 2) {
+    return { state: 'neighbor', subject: s, grade: g, fallbackGrade: best, count: (lib[best] || []).length, text: TYPE_SCOPE_TEXT.neighbor };
+  }
+  return { state: 'generic', subject: s, grade: g, fallbackGrade: '', count: 0, text: TYPE_SCOPE_TEXT.generic };
+}
+
+/** 题型库提示块 + 作用域回执（新签名；opts.fallback=true 时才真的回退注入邻近年级题型） */
+function buildTypeLibBlockEx(subject, grade, opts) {
+  const sc = typeLibScope(subject, grade);
+  const useFallback = !!(opts && opts.fallback);
+  const useGrade = sc.state === 'exact' ? sc.grade
+    : (useFallback && sc.state === 'neighbor' ? sc.fallbackGrade : '');
+  const types = useGrade ? ((QUESTION_TYPES[subject] || {})[useGrade] || []) : [];
+  const block = types.length
+    ? ((useGrade === sc.grade ? '【本年级真实题型' : '【邻近年级真实题型（本年级暂无题库，供参照）') +
+       '（必须严格按这些题型出题，不得自创其他题型，题干表述贴近学校试卷）】\n' +
+       types.map(t => '- ' + t.name + '（题型 type=' + t.type + '）：' + t.hint).join('\n'))
+    : '';
+  return {
+    block: block,
+    scope: Object.assign({}, sc, { used: !!block, usedGrade: useGrade })
+  };
+}
+
 /** 题型库提示块（出题用）：按学科×年级给真实题型模板。无该年级题型 → ''（零回归）。 */
 function buildTypeLibBlock(subject, grade) {
-  const types = (QUESTION_TYPES[subject] || {})[grade];
-  if (!types || !types.length) return '';
-  return '【本年级真实题型（必须严格按这些题型出题，不得自创其他题型，题干表述贴近学校试卷）】\n' +
-    types.map(t => '- ' + t.name + '（题型 type=' + t.type + '）：' + t.hint).join('\n');
+  return buildTypeLibBlockEx(subject, grade, null).block;
+}
+
+/** 配比是否真的生效（配比里没有一个合法题型名就等于没配） */
+function typeMixActive(subject, grade, mix) {
+  return normTypeMix(subject, grade, mix).length > 0;
+}
+
+/** 出卷时对外回执的作用域（配比生效 → mix 优先于题型库） */
+function examTypeScope(subject, grade, mix) {
+  const sc = typeLibScope(subject, grade);
+  if (typeMixActive(subject, grade, mix)) {
+    return Object.assign({}, sc, { state: 'mix', text: TYPE_SCOPE_TEXT.mix, used: true, usedGrade: sc.grade });
+  }
+  return sc;
 }
 
 /** 用户指定配比 → 合法题型列表（iPad/网页可选传入 [{name,count}]）。
@@ -809,6 +891,10 @@ async function genExam(app, input, openid) {
     knowledgePoints: parsed.knowledgePoints, suggestedDuration: parsed.suggestedDuration,
     questions: parsed.questions, markdown: '', rawText: '', answers: parsed.answersMarkdown,
     origin: 'ai', status: 'published', createdBy: str(input.createdBy, 10) || 'mini',
+    // 题型库作用域回执（只增不改）：告诉前端这份卷子用的是本年级题型库、配比，还是通用要求。
+    // 没有这个字段时，「题型库没覆盖」和「已覆盖」在家长眼里长得一模一样。
+    typeScope: examTypeScope(input.subject, input.grade,
+      (input.scope && input.scope.questionTypes) || input.questionTypes),
     createdAt: nowMs(), updatedAt: nowMs()
   };
   try {
@@ -1427,17 +1513,26 @@ function normChoice(v) { return String(v == null ? '' : v).trim().toUpperCase().
 function cleanChoiceOption(s) {
   return str(s, 100).trim().replace(/^[A-Fa-f][．.、]\s*/, '');
 }
-/** 选择题参考答案归一为单个字母（兼容 “A” / “A. 文本” / “选A” 等写法） */
+/** 选择题参考答案归一为单个字母（兼容 “A” / “A. 文本” / “选A” / “答案是：B” / “B项” 等写法）
+ *  ⚠️ 旧实现只 match(/^[A-Fa-f]/)，遇到「选B」「答案是C」一律落到 normChoice 取首字 →
+ *  得到「选」「答」这种非字母毒值，judgeChoice 拿它比对 → **孩子选对也判错**（2026-12-03 修）。
+ *  仍无法确定字母时返回 ''（宁可露出「缺答案」让巡检抓到，也不要塞一个错答案）。 */
 function choiceAnswerLetter(v) {
-  const m = String(v == null ? '' : v).match(/^[A-Fa-f]/);
-  if (m) return m[0].toUpperCase();
-  return normChoice(v);
+  const s = String(v == null ? '' : v).trim();
+  const m = s.match(/选\s*([A-Fa-f])/)                       // 选B / 选 B
+    || s.match(/答案(?:是|为)?\s*[:：]?\s*([A-Fa-f])/)        // 答案是：C / 答案为D
+    || s.match(/^([A-Fa-f])/)                                // B / B. 13 / b、
+    || s.match(/(?:^|[^A-Za-z])([A-Fa-f])(?![A-Za-z])/);      // B项 / （C）
+  if (m) return m[1].toUpperCase();
+  const n = normChoice(s);
+  return /^[A-F]$/.test(n) ? n : '';
 }
 
-/** 本地判定 choice（确定性，不调 AI） */
+/** 本地判定 choice（确定性，不调 AI）
+ *  两侧用同一套 choiceAnswerLetter 归一：孩子写「选B」与标准答案「B」必须判对（旧版用 normChoice 各取首字，'选B' vs 'B' 必错）。 */
 function judgeChoice(q, ans) {
-  const your = normChoice(ans && ans.text);
-  const correct = !!your && your === normChoice(q.answer);
+  const your = choiceAnswerLetter(ans && ans.text);
+  const correct = !!your && your === choiceAnswerLetter(q.answer);
   return { qid: q.id, correct: correct, score: correct ? (q.points || 0) : 0, ocrText: '', diagnosis: { errorType: '', errorDesc: correct ? '' : '选择题选项与正确答案不符', suggestion: correct ? '' : '对照选项再确认' } };
 }
 
@@ -2320,6 +2415,8 @@ async function genUnitReview(app, input, openid) {
     questions: parsed.questions, markdown: '', rawText: '', answers: parsed.answersMarkdown,
     origin: 'unit_review', unitId: unitId, kpTopics: topics,
     status: 'published', createdBy: str(input.createdBy, 10) || 'ipad',
+    // 同 genExam：把「题型库命中哪一层」落库回执（单元复习最容易踩：grade 空的旧单测就落 generic）
+    typeScope: examTypeScope(subject, grade, input.questionTypes),
     createdAt: nowMs(), updatedAt: nowMs()
   };
   try {
@@ -2896,7 +2993,9 @@ exports.main = async (rawEvent) => {
       // 题型库（学科×年级真实题型模板）：客户端出卷 UI 的题型选项来源，服务端为唯一真相源
       case 'listQuestionTypes': {
         const s = str(event.subject, 20), g = str(event.grade, 20);
-        return { ok: true, subject: s, grade: g, types: ((QUESTION_TYPES[s] || {})[g] || []).map(t => ({ name: t.name, hint: t.hint, type: t.type })) };
+        const types = ((QUESTION_TYPES[s] || {})[g] || []).map(t => ({ name: t.name, hint: t.hint, type: t.type }));
+        // 附作用域：端上据此提示「本年级暂无题型库」，而不是给一个空列表让用户以为出错了
+        return { ok: true, subject: s, grade: g, types: types, scope: typeLibScope(s, g) };
       }
       case 'listMistakes': return await listMistakes(app, openid, { subject: str(event.subject, 20), topics: Array.isArray(event.topics) ? event.topics : [], activeOnly: event.activeOnly });
       case 'listTextbooks': return await listTextbooks(app, openid, { subject: str(event.subject, 20), grade: str(event.grade, 10), term: str(event.term, 10) });
@@ -2933,6 +3032,7 @@ if (process.env.EXAM_TEST) {
     resolveChildScope,
     addOnce, isNoPackError, buildBlindSpotHint, unitTypeHint, buildGenUser,
     buildTypeLibBlock, normTypeMix, buildTypeMixBlock, QUESTION_TYPES,
+    typeLibScope, buildTypeLibBlockEx, examTypeScope, typeMixActive, TYPE_SCOPE_TEXT, GRADE_NUM,
     normFigure, saveExam, listExams
   };
 }

@@ -124,7 +124,8 @@ function defaultPace() {
     weekStart: '',              // 当周起始日（周一），用于周计数重置
     lastSessionAt: 0,           // 上次学习行为时间戳
     warnedDate: '',             // 当日已弹过「该让大脑歇歇啦」的日期（每节只弹一次）
-    sessionStartAt: 0           // 当前学习行为开始时间戳（用于按时长扣减）
+    sessionStartAt: 0,          // 当前**前台**段起算时间戳（切后台即清零）
+    sessionFgMs: 0              // 本次会话已累计的**前台**毫秒（切后台时并入）
   };
 }
 
@@ -215,6 +216,7 @@ function spend(u, minutes, cfg) {
   p.weekUsedMin += min;
   p.lastSessionAt = Date.now();
   p.sessionStartAt = 0;
+  p.sessionFgMs = 0;          // 已按次扣减过，本轮会话归零（避免随后 settle 再扣一次）
 
   return {
     spent: min,
@@ -239,17 +241,61 @@ function markSessionStart(u, cfg) {
 }
 
 /**
- * 结算当前学习行为：返回应扣减的分钟数并清空起点。
- * 未记录起点（没调 markSessionStart）时返回 0。
+ * 切后台 / 弹窗遮罩 / 息屏：把当前前台段并入 sessionFgMs 并停表（幂等）。
+ *
+ * 【为什么需要它】旧实现按 wall clock 算：markSessionStart 后到 settleSession 之间
+ * 不管人在不在，全部计时。孩子打开导学去吃饭，回来结算会一路算到 cap*1.5 上限
+ * —— **多扣精力**，而精力条本意是反映真实投入。
+ *
+ * @returns {Number} 本次会话已累计的前台毫秒（无起点时原样返回）
+ */
+function pauseSession(u, cfg) {
+  const p = normalizePace(u, cfg);
+  const startedAt = p.sessionStartAt;
+  if (!startedAt) return Math.max(0, Number(p.sessionFgMs) || 0);
+  // 系统时间被回拨时 elapsed 会是负数，夹到 0，绝不让它把已累计时长抵消掉
+  const elapsed = Math.max(0, Date.now() - startedAt);
+  p.sessionFgMs = Math.max(0, Number(p.sessionFgMs) || 0) + elapsed;
+  p.sessionStartAt = 0;
+  return p.sessionFgMs;
+}
+
+/**
+ * 回到前台：重新起算前台段（已有起点时不重复起算）。
+ * 只在「已暂停但未结算」的会话（sessionFgMs>0）上恢复 —— 否则任意页面 onShow
+ * 都会凭空开一个计时，最终 settle 时扣掉一段没人学的时间。
+ * @returns {Number} 恢复后的起点时间戳；没有待恢复会话时返回 0
+ */
+function resumeSession(u, cfg) {
+  const p = normalizePace(u, cfg);
+  if (p.sessionStartAt) return p.sessionStartAt;
+  if (!(Number(p.sessionFgMs) > 0)) return 0;
+  p.sessionStartAt = Date.now();
+  p.lastSessionAt = p.sessionStartAt;
+  return p.sessionStartAt;
+}
+
+/**
+ * 结算当前学习行为：返回应扣减的分钟数并清空累计。
+ * 未记录起点且无前台累计（没调 markSessionStart）时返回 0。
+ *
+ * 口径：**只算前台时长**。旧数据里只有 sessionStartAt 没有 sessionFgMs 时，
+ * 等价于按 wall clock 累加（与改动前完全一致，不改变历史行为的算法边界）。
+ *
  * @returns {Number} 分钟数（≥1 的整数；未超 cap 时可小于 cap）
  */
 function settleSession(u, cfg) {
   const p = normalizePace(u, cfg);
   const conf = cfg || derivePaceConfig(u.learner, u.grade);
   const startedAt = p.sessionStartAt;
-  p.sessionStartAt = 0;
-  if (!startedAt) return 0;
-  const min = Math.max(1, Math.round((Date.now() - startedAt) / 60000));
+  let fgMs = Math.max(0, Number(p.sessionFgMs) || 0);
+  if (startedAt) {
+    fgMs += Math.max(0, Date.now() - startedAt);
+    p.sessionStartAt = 0;
+  }
+  p.sessionFgMs = 0;
+  if (!fgMs) return 0;
+  const min = Math.max(1, Math.round(fgMs / 60000));
   // 单节封顶计入上限 +50%，防止忘记结算时把一天一次性掏空
   return Math.min(min, Math.ceil(conf.singleSessionCapMin * 1.5));
 }
@@ -327,7 +373,7 @@ module.exports = {
   // 数据
   defaultPace, weekStart, normalizePace,
   // 行为
-  spend, markSessionStart, settleSession,
+  spend, markSessionStart, settleSession, pauseSession, resumeSession,
   // 视图
   snapshot, checkSessionCap, sessionCapOf
 };

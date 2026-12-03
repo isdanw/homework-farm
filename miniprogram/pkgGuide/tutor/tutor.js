@@ -109,6 +109,8 @@ Page({
 
   onShow() {
     if (this._locked) return;
+    // 精力条（P1）：回到前台恢复计时（只对「暂停中且未结算」的会话生效，幂等）
+    try { store.resumePaceSession(); } catch (e) {}
     this.setData({ archivedCount: tutorStore.archiveCount() });
     // 从 unitKp 清单页返回后本地卡/清单可能变了 → 刷新覆盖进度
     this._refreshUnitProgress();
@@ -202,6 +204,8 @@ Page({
   onHide() {
     speech.stop(true);
     if (this.data.speakingIdx !== -1) this.setData({ speakingIdx: -1 });
+    // 精力条（P1）：停表。只累计前台时长，避免「开着页面走人」把精力扣到上限
+    try { store.pausePaceSession(); } catch (e) {}
   },
 
   /* ---------------- 朗读（同声传译插件，端上不录音） ---------------- */
